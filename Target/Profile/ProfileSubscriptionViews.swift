@@ -154,6 +154,12 @@ struct SubscriptionIntakePreview: View {
                     Text("profile.subscription.preview.imported-nodes").foregroundStyle(.secondary)
                     Text("\(summary.nodeCount)")
                 }
+                if summary.skippedTLSVerificationNodeCount > 0 {
+                    GridRow {
+                        Text("profile.subscription.preview.unverified-proxy-certificates").foregroundStyle(.secondary)
+                        Text("\(summary.skippedTLSVerificationNodeCount)")
+                    }
+                }
                 if summary.skippedNodeCount > 0 {
                     GridRow {
                         Text("profile.subscription.preview.skipped-nodes").foregroundStyle(.secondary)

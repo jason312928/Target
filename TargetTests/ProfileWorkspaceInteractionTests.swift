@@ -701,12 +701,24 @@ final class ProfileWorkspaceInteractionTests: XCTestCase {
         try await waitForSubscriptionCompletion(successFixture.model)
         XCTAssertNotNil(successFixture.model.pendingSubscriptionIntake)
         XCTAssertEqual(try successFixture.store.listProfiles().count, beforeCount)
+        let draft = "{\"draft\":true}"
+        successFixture.model.updateEditor(draft)
         successFixture.model.confirmSubscriptionUpdate()
         try await waitForProfileWork(successFixture.model)
         XCTAssertNil(successFixture.model.pendingSubscriptionIntake)
         XCTAssertEqual(try successFixture.store.listProfiles().count, beforeCount + 1)
-        XCTAssertEqual(successFixture.model.selectedProfile?.name, "New Provider")
-        XCTAssertEqual(successFixture.model.selectedProfile?.validRevision, 1)
+        XCTAssertEqual(successFixture.model.selectedID, successFixture.first.id)
+        XCTAssertEqual(successFixture.model.editorText, draft)
+        XCTAssertTrue(successFixture.model.isDirty)
+        XCTAssertNil(successFixture.model.pendingOperation)
+        XCTAssertEqual(try successFixture.store.selectedProfileID(), successFixture.first.id)
+        let imported = try XCTUnwrap(successFixture.model.profiles.first { $0.name == "New Provider" })
+        XCTAssertEqual(imported.validRevision, 1)
+        successFixture.model.requestSelection(imported.id)
+        let selectionResult = await successFixture.model.resolveUnsavedChanges(.discardChanges)
+        XCTAssertEqual(selectionResult, .resolved)
+        try await waitForProfileWork(successFixture.model)
+        XCTAssertEqual(successFixture.model.selectedID, imported.id)
     }
 
     func testProfileSwitchCancelsInFlightSubscriptionAndRejectsStaleCandidate() async throws {

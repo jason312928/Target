@@ -429,9 +429,15 @@ struct LogsView: View {
                                 .foregroundStyle(.secondary)
                             Text(LocalizedStringKey("logs.level.\(entry.level.rawValue)"))
                                 .foregroundStyle(levelColor(entry.level))
-                            Text(entry.message)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                if let stage = entry.outboundFailureStage {
+                                    Text(LocalizedStringKey("logs.outbound-failure.\(stage.rawValue)"))
+                                        .fontWeight(.semibold)
+                                }
+                                Text(entry.message)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .font(.caption.monospaced())
                         .padding(.horizontal, TargetUI.pagePadding)

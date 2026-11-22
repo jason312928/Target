@@ -725,8 +725,17 @@ actor TargetAutomationOperations {
             .failure(code: "subscription_payload_invalid", message: "The subscription response exceeds the safe limit.")
         case .cancelled:
             .failure(code: "subscription_fetch_failed", message: "The subscription request was cancelled.")
-        case .timedOut, .invalidResponse, .httpStatus, .transportFailure, .transport:
-            .failure(code: "subscription_fetch_failed", message: "The subscription could not be downloaded safely.")
+        case .timedOut:
+            .failure(code: "subscription_fetch_failed", message: "The subscription download timed out. Check connectivity and retry.")
+        case .httpStatus(let status):
+            .failure(code: "subscription_fetch_failed", message: "The subscription server returned HTTP \(status). Check the subscription link and access.")
+        case .transport(let failure):
+            .failure(
+                code: "subscription_fetch_failed",
+                message: "Subscription connection failed (\(failure.category.rawValue)). Check connectivity and the provider URL."
+            )
+        case .invalidResponse, .transportFailure:
+            .failure(code: "subscription_fetch_failed", message: "The subscription server response could not be read.")
         }
     }
 
@@ -810,7 +819,7 @@ actor TargetAutomationOperations {
     ]
     private static let autoInvalidatingActions: Set<String> = [
         "smart.apply", "smart.continuity.apply", "policy.select", "policy.reset",
-        "profile.import", "profile.subscribe", "profile.subscription-update", "profile.select", "profile.delete",
+        "profile.import", "profile.subscription-update", "profile.select", "profile.delete",
         "route.bind", "route.remove", "engine.start", "engine.stop", "connection.start", "connection.stop", "connection.restart"
     ]
     private static let argumentFreeActions = Set(commands).subtracting([

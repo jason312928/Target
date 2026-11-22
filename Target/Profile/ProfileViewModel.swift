@@ -890,9 +890,12 @@ final class ProfileViewModel {
         // A recovery decision owns the next replacement action. This also
         // prevents a clean editor from overwriting a recoverable older intent.
         guard pendingOperation == nil, !isPerformingPersistence, !isExporting, persistenceTask == nil else { return }
-        invalidateSmartApplication()
-        smartAuto?.requestStop(reason: "identityChanged")
-        guard !isDirty else {
+        let preservesEditor = operation.addsSubscription && selectedID != nil
+        if !preservesEditor {
+            invalidateSmartApplication()
+            smartAuto?.requestStop(reason: "identityChanged")
+        }
+        guard !isDirty || preservesEditor else {
             pendingOperation = operation
             unsavedChangesPresentation.requestPresentation()
             return
@@ -915,7 +918,8 @@ final class ProfileViewModel {
         }
         let store = store
         let operations = subscriptionOperations
-        await smartAuto?.off(reason: "identityChanged")
+        let preservesEditor = operation.addsSubscription && selectedID != nil
+        if !preservesEditor { await smartAuto?.off(reason: "identityChanged") }
         if case .importCandidate = operation { isCommittingImport = true }
         do {
             let snapshot = try await ProfileBackgroundWork.run {
@@ -934,8 +938,7 @@ final class ProfileViewModel {
                         try store.select(id)
                     case .importCandidate(let candidate, let name): _ = try store.importCandidate(candidate, name: name)
                     case .applySubscription(let pending):
-                        let profile = try operations.commit(pending)
-                        try store.select(profile.id)
+                        _ = try operations.commit(pending)
                     }
                     return try store.snapshot()
                 }
@@ -943,7 +946,13 @@ final class ProfileViewModel {
             cancelSubscriptionOperation(clearCandidate: true)
             subscriptionFailureDiagnostic = nil
             if case .importCandidate = operation { pendingImportCandidate = nil } else { cancelPreparedImport() }
-            applySnapshot(snapshot)
+            let keepsSelection = preservesEditor && snapshot.selectedID == selectedID
+            if keepsSelection {
+                profiles = snapshot.profiles
+                cachedCatalogs = snapshot.catalogs
+            } else {
+                applySnapshot(snapshot)
+            }
             switch operation {
             case .selectPolicy(_, let selectorTag, let outboundTag): selectPolicy(selectorTag: selectorTag, outboundTag: outboundTag)
             case .restore: messageKey = "profile.message.restored"
@@ -956,7 +965,7 @@ final class ProfileViewModel {
                 }
             default: break
             }
-            markReadinessChanged()
+            if !keepsSelection { markReadinessChanged() }
         } catch let error as ProfileStoreError {
             if case .applySubscription(let pending) = operation {
                 if case .validationFailed(let diagnostic) = error {

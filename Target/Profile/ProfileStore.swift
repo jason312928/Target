@@ -251,6 +251,7 @@ final class ProfileStore: @unchecked Sendable {
             let normalizedName = try validatedName(name)
             try ensureRoot()
             let originalProfiles = try loadManifest()
+            let shouldSelectImportedProfile = try subscription == nil || loadSelection() == nil
             let originalManifestEnvelope = try importFileOperations.readFile(at: safeRootFile(Self.manifestName))
             let originalSelectionEnvelope = try importFileOperations.readFile(at: safeRootFile(Self.selectionName))
             let timestamp = now()
@@ -301,16 +302,18 @@ final class ProfileStore: @unchecked Sendable {
                 journal.stage = .manifestCommitted
                 try persistImportJournal(journal, in: transaction)
                 try transferFaults.check(.importAfterManifestCommit)
-                try transferFaults.check(.importSelectionWrite)
-                try encryptedStorage.write(
-                    try JSONEncoder().encode(profile.id.uuidString),
-                    kind: .selection,
-                    logicalPath: Self.selectionName,
-                    url: safeRootFile(Self.selectionName)
-                )
-                journal.stage = .selectionCommitted
-                try persistImportJournal(journal, in: transaction)
-                try transferFaults.check(.importAfterSelectionCommit)
+                if shouldSelectImportedProfile {
+                    try transferFaults.check(.importSelectionWrite)
+                    try encryptedStorage.write(
+                        try JSONEncoder().encode(profile.id.uuidString),
+                        kind: .selection,
+                        logicalPath: Self.selectionName,
+                        url: safeRootFile(Self.selectionName)
+                    )
+                    journal.stage = .selectionCommitted
+                    try persistImportJournal(journal, in: transaction)
+                    try transferFaults.check(.importAfterSelectionCommit)
+                }
                 try encryptedStorage.authenticateExistingTree()
                 journal.stage = .completed
                 try persistImportJournal(journal, in: transaction)

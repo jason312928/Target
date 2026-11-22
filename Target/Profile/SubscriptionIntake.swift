@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import Yams
 
@@ -46,6 +47,7 @@ struct SubscriptionCompatibilitySummary: Equatable, Sendable {
     /// Number of recognized provider nodes before compatibility filtering.
     let totalNodeCount: Int
     let skippedNodeCount: Int
+    /// Imported outbounds configured to skip verification of the proxy server certificate.
     let skippedTLSVerificationNodeCount: Int
     let skippedProtocols: [SubscriptionSkippedProtocol]
     let protocols: [SubscriptionProxyProtocol]
@@ -139,7 +141,7 @@ struct SubscriptionNormalizer: Sendable {
         guard !trimmed.isEmpty else { throw SubscriptionIntakeError.emptyPayload }
 
         if trimmed.first == "{" || trimmed.first == "[" {
-            return try normalizeJSONCandidate(data, text: trimmed)
+            return try normalizeJSONCandidate(data)
         }
         if let parsed = try parseURIListIfRecognized(trimmed) {
             return try generatedResult(
@@ -160,7 +162,7 @@ struct SubscriptionNormalizer: Sendable {
         throw SubscriptionIntakeError.formatUnsupported
     }
 
-    private func normalizeJSONCandidate(_ data: Data, text: String) throws -> SubscriptionNormalizationResult {
+    private func normalizeJSONCandidate(_ data: Data) throws -> SubscriptionNormalizationResult {
         let object: Any
         do { object = try JSONSerialization.jsonObject(with: data) }
         catch { throw SubscriptionIntakeError.payloadInvalid }
@@ -185,7 +187,7 @@ struct SubscriptionNormalizer: Sendable {
                     return SubscriptionProxyProtocol(rawValue: type) != nil
                 }.count,
                 skippedNodeCount: 0,
-                skippedTLSVerificationNodeCount: 0,
+                skippedTLSVerificationNodeCount: unverifiedProxyCertificateCount(outbounds),
                 skippedProtocols: [],
                 protocols: protocols,
                 warnings: [],
@@ -369,7 +371,7 @@ struct SubscriptionNormalizer: Sendable {
             throw SubscriptionIntakeError.variantUnsupported
         }
         let password = [components.password, components.user, query["password"]]
-            .compactMap { $0?.removingPercentEncoding }
+            .compactMap { $0 }
             .first { !$0.isEmpty }
         guard let password else { throw SubscriptionIntakeError.payloadInvalid }
 
@@ -390,17 +392,21 @@ struct SubscriptionNormalizer: Sendable {
     }
 
     private func normalizeClashYAML(_ text: String) throws -> SubscriptionNormalizationResult {
-        let loaded: Any
-        do { loaded = try Yams.load(yaml: text) as Any }
-        catch { throw SubscriptionIntakeError.payloadInvalid }
-        guard let root = stringDictionary(loaded), let rawProxies = root["proxies"] as? [Any], !rawProxies.isEmpty else {
+        let root: Node.Mapping
+        do {
+            guard let mapping = try Yams.compose(yaml: text)?.mapping else {
+                throw SubscriptionIntakeError.payloadInvalid
+            }
+            root = mapping
+        } catch { throw SubscriptionIntakeError.payloadInvalid }
+        guard let rawProxies = clashField("proxies", in: root)?.sequence, !rawProxies.isEmpty else {
             throw SubscriptionIntakeError.payloadInvalid
         }
         guard rawProxies.count <= Self.maximumNodeCount else { throw SubscriptionIntakeError.complexityLimitExceeded }
         var nodes: [ProviderNode] = []
         var skippedProtocols: [SubscriptionSkippedProtocol] = []
         for raw in rawProxies {
-            guard let proxy = stringDictionary(raw), let type = nonemptyString(proxy["type"])?.lowercased() else {
+            guard let proxy = stringDictionary(raw.any), let type = nonemptyString(proxy["type"])?.lowercased() else {
                 throw SubscriptionIntakeError.payloadInvalid
             }
             switch type {
@@ -408,7 +414,11 @@ struct SubscriptionNormalizer: Sendable {
             case "vmess": nodes.append(try clashVMess(proxy))
             case "vless": nodes.append(try clashVLESS(proxy))
             case "trojan": nodes.append(try clashTrojan(proxy))
-            case "anytls": nodes.append(try clashAnyTLS(proxy))
+            case "anytls":
+                // YAML resolves unquoted numeric passwords as numbers. Use the
+                // scalar text for authentication, including leading zeros.
+                let password = raw.mapping.flatMap { clashField("password", in: $0)?.scalar?.string }
+                nodes.append(try clashAnyTLS(proxy, password: password))
             case let type where Self.skippableUnsupportedSchemes[type] != nil:
                 skippedProtocols.append(Self.skippableUnsupportedSchemes[type]!)
             default: throw SubscriptionIntakeError.protocolUnsupported
@@ -416,13 +426,35 @@ struct SubscriptionNormalizer: Sendable {
         }
         guard !nodes.isEmpty else { throw SubscriptionIntakeError.protocolUnsupported }
         let semanticKeys: Set<String> = ["proxy-groups", "rules", "rule-providers", "proxy-providers", "dns", "tun", "script"]
-        var warnings: [SubscriptionCompatibilityWarning] = root.keys.contains(where: semanticKeys.contains)
+        var warnings: [SubscriptionCompatibilityWarning] = semanticKeys.contains { clashField($0, in: root) != nil }
             ? [.providerSemanticsNotImported] : []
         if !skippedProtocols.isEmpty { warnings.append(.unsupportedNodesSkipped) }
         return try generatedResult(
             nodes: nodes, format: .clashYAML, warnings: warnings,
             totalNodeCount: rawProxies.count, skippedProtocols: skippedProtocols
         )
+    }
+
+    // Honor YAML merge precedence while keeping the scalar representation of
+    // fields such as passwords and avoiding construction of provider rules.
+    private func clashField(_ name: String, in mapping: Node.Mapping) -> Node? {
+        var budget = 1_024
+        let mergeTag = Tag(.merge)
+        func lookup(_ mapping: Node.Mapping) -> Node? {
+            guard budget > 0 else { return nil }
+            budget -= 1
+            if let value = mapping[name] { return value }
+            for entry in mapping.reversed() where entry.key.tag == mergeTag {
+                if let merged = entry.value.mapping, let value = lookup(merged) { return value }
+                if let sequence = entry.value.sequence {
+                    for item in sequence {
+                        if let merged = item.mapping, let value = lookup(merged) { return value }
+                    }
+                }
+            }
+            return nil
+        }
+        return lookup(mapping)
     }
 
     private func clashShadowsocks(_ proxy: [String: Any]) throws -> ProviderNode {
@@ -493,19 +525,58 @@ struct SubscriptionNormalizer: Sendable {
         return ProviderNode(name: common.name, protocolKind: .trojan, outbound: outbound)
     }
 
-    private func clashAnyTLS(_ proxy: [String: Any]) throws -> ProviderNode {
+    private func clashAnyTLS(_ proxy: [String: Any], password: String?) throws -> ProviderNode {
         let common = try clashCommon(proxy)
-        guard let password = nonemptyString(proxy["password"]),
-              (boolean(proxy["tls"]) ?? true) else {
+        guard let password, !password.isEmpty, !(proxy["password"] is NSNull) else {
+            throw SubscriptionIntakeError.payloadInvalid
+        }
+        let unsupportedOptions = [
+            "fingerprint", "name-cert-verify", "certificate", "private-key", "ech-opts",
+            "shadow-tls-opts", "restls-opts", "jls-opts", "reality-opts", "dialer-proxy",
+            "interface-name", "routing-mark", "ip-version", "ws-opts", "grpc-opts", "h2-opts"
+        ]
+        guard !unsupportedOptions.contains(where: { proxy[$0] != nil }),
+              proxy["network"] == nil || nonemptyString(proxy["network"]) == "tcp",
+              proxy["tls"] == nil || boolean(proxy["tls"]) == true,
+              proxy["tfo"] == nil || boolean(proxy["tfo"]) == false,
+              proxy["mptcp"] == nil || boolean(proxy["mptcp"]) == false,
+              proxy["disable-reuse"] == nil || boolean(proxy["disable-reuse"]) == false else {
             throw SubscriptionIntakeError.variantUnsupported
         }
-        var tls = tlsObject(serverName: nonemptyString(proxy["servername"] ?? proxy["sni"]) ?? common.server)
-        applyClashTLSVerification(proxy, to: &tls)
+        let sni = nonemptyString(proxy["sni"])
+        let serverName = nonemptyString(proxy["servername"])
+        guard proxy["sni"] == nil || proxy["sni"] is String,
+              proxy["servername"] == nil || proxy["servername"] is String,
+              sni == nil || serverName == nil || sni == serverName else {
+            throw SubscriptionIntakeError.variantUnsupported
+        }
+        var tls = tlsObject(serverName: sni ?? serverName ?? common.server)
+        try applyClashTLSVerification(proxy, to: &tls)
         try applyClashTLSCompatibility(proxy, allowsScalarALPN: true, to: &tls)
-        let outbound: [String: Any] = [
+        var outbound: [String: Any] = [
             "type": "anytls", "server": common.server, "server_port": common.port,
             "password": password, "tls": tls
         ]
+        for (source, destination) in [
+            ("idle-session-check-interval", "idle_session_check_interval"),
+            ("idle-session-timeout", "idle_session_timeout"),
+            ("min-idle-session", "min_idle_session")
+        ] {
+            guard let raw = proxy[source] else { continue }
+            let number = (raw as? Int) ?? (raw as? String).flatMap(Int.init)
+            guard let number, !(raw is Bool), (0...(Int.max / 1_000_000_000)).contains(number) else {
+                throw SubscriptionIntakeError.variantUnsupported
+            }
+            if source == "min-idle-session" {
+                outbound[destination] = number
+            } else {
+                outbound[destination] = "\(number)s"
+            }
+        }
+        if let raw = proxy["client-metadata"] {
+            guard let metadata = raw as? String else { throw SubscriptionIntakeError.variantUnsupported }
+            outbound["client_metadata"] = metadata
+        }
         return ProviderNode(name: common.name, protocolKind: .anytls, outbound: outbound)
     }
 
@@ -528,7 +599,7 @@ struct SubscriptionNormalizer: Sendable {
         let serverName = nonemptyString(proxy["servername"] ?? proxy["sni"]) ?? server
         if tls {
             var tlsOptions = tlsObject(serverName: serverName)
-            applyClashTLSVerification(proxy, to: &tlsOptions)
+            try applyClashTLSVerification(proxy, to: &tlsOptions)
             try applyClashTLSCompatibility(proxy, to: &tlsOptions)
             outbound["tls"] = tlsOptions
         } else if proxy.keys.contains("client-fingerprint") || proxy.keys.contains("alpn") {
@@ -563,16 +634,25 @@ struct SubscriptionNormalizer: Sendable {
         }
     }
 
-    private func applyClashTLSVerification(_ proxy: [String: Any], to tls: inout [String: Any]) {
-        if boolean(proxy["skip-cert-verify"]) == true {
-            tls["insecure"] = true
+    private func applyClashTLSVerification(_ proxy: [String: Any], to tls: inout [String: Any]) throws {
+        guard let value = proxy["skip-cert-verify"] else { return }
+        guard let insecure = boolean(value) else { throw SubscriptionIntakeError.variantUnsupported }
+        tls["insecure"] = insecure
+    }
+
+    private func unverifiedProxyCertificateCount(_ outbounds: [[String: Any]]) -> Int {
+        outbounds.count { outbound in
+            guard let tls = outbound["tls"] as? [String: Any],
+                  let enabled = tls["enabled"] as? NSNumber, CFGetTypeID(enabled) == CFBooleanGetTypeID(),
+                  let insecure = tls["insecure"] as? NSNumber, CFGetTypeID(insecure) == CFBooleanGetTypeID() else { return false }
+            return enabled.boolValue && insecure.boolValue
         }
     }
 
     private func generatedResult(
         nodes: [ProviderNode], format: SubscriptionPayloadFormat,
         warnings: [SubscriptionCompatibilityWarning], totalNodeCount: Int? = nil,
-        skippedProtocols: [SubscriptionSkippedProtocol] = [], skippedTLSVerificationNodeCount: Int = 0
+        skippedProtocols: [SubscriptionSkippedProtocol] = []
     ) throws -> SubscriptionNormalizationResult {
         guard !nodes.isEmpty else { throw SubscriptionIntakeError.payloadInvalid }
         var usedTags = Set<String>(["Proxy", "direct", "target-mixed"])
@@ -604,7 +684,7 @@ struct SubscriptionNormalizer: Sendable {
                 nodeCount: nodes.count,
                 totalNodeCount: totalNodeCount ?? nodes.count,
                 skippedNodeCount: skippedProtocols.count,
-                skippedTLSVerificationNodeCount: skippedTLSVerificationNodeCount,
+                skippedTLSVerificationNodeCount: unverifiedProxyCertificateCount(outbounds),
                 skippedProtocols: Array(Set(skippedProtocols)).sorted { $0.rawValue < $1.rawValue },
                 protocols: Set(nodes.map(\.protocolKind)).sorted { $0.rawValue < $1.rawValue },
                 warnings: warnings,

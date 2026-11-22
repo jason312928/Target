@@ -89,6 +89,12 @@ enum ProfileWorkspaceOperation: Sendable {
     case restore(UUID)
     case importCandidate(ProfileImportCandidate, name: String)
     case applySubscription(PendingSubscriptionIntake)
+
+    var addsSubscription: Bool {
+        guard case .applySubscription(let pending) = self,
+              case .newProfile = pending.destination else { return false }
+        return true
+    }
 }
 
 enum ProfileUnsavedChangesDecision {

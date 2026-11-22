@@ -276,22 +276,28 @@ struct SubscriptionURLPolicy: Sendable {
     }
 }
 
-private final class SubscriptionRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    let policy: SubscriptionURLPolicy
-    let conditionalHeaders: [String: String]
-    private(set) var rejectedRedirect = false
+/// A single URLSession download. Delegate callbacks are serialized by URLSession.
+private final class SubscriptionDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let policy: SubscriptionURLPolicy
+    private let conditionalHeaders: [String: String]
+    private let maximumResponseBytes: Int
+    private let result: AsyncThrowingStream<SubscriptionResponse, Error>.Continuation
+    private var response: HTTPURLResponse?
+    private var data = Data()
 
-    init(policy: SubscriptionURLPolicy, conditionalHeaders: [String: String]) {
+    init(
+        policy: SubscriptionURLPolicy, conditionalHeaders: [String: String], maximumResponseBytes: Int,
+        result: AsyncThrowingStream<SubscriptionResponse, Error>.Continuation
+    ) {
         self.policy = policy
         self.conditionalHeaders = conditionalHeaders
+        self.maximumResponseBytes = maximumResponseBytes
+        self.result = result
     }
 
     func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
     ) {
         do {
             guard let url = request.url else { throw SubscriptionUpdateError.unsafeRedirect }
@@ -304,9 +310,70 @@ private final class SubscriptionRedirectDelegate: NSObject, URLSessionTaskDelega
             }
             completionHandler(compatibleRequest)
         } catch {
-            rejectedRedirect = true
+            result.finish(throwing: SubscriptionUpdateError.unsafeRedirect)
             completionHandler(nil)
         }
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            result.finish(throwing: SubscriptionUpdateError.invalidResponse)
+            completionHandler(.cancel)
+            return
+        }
+        self.response = http
+        switch http.statusCode {
+        case 304:
+            succeed(with: http, status: .notModified)
+        case 200...299 where http.expectedContentLength <= Int64(maximumResponseBytes):
+            completionHandler(.allow)
+            return
+        case 200...299:
+            fail(.responseTooLarge, byteCount: 0)
+        default:
+            fail(.httpStatus(http.statusCode), byteCount: 0)
+        }
+        completionHandler(.cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive bytes: Data) {
+        guard bytes.count <= maximumResponseBytes - data.count else {
+            fail(.responseTooLarge, byteCount: data.count + bytes.count)
+            dataTask.cancel()
+            return
+        }
+        data.append(bytes)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            result.finish(throwing: error)
+        } else if let response {
+            succeed(with: response, status: .updated)
+        } else {
+            result.finish(throwing: SubscriptionUpdateError.invalidResponse)
+        }
+    }
+
+    private func succeed(with response: HTTPURLResponse, status: SubscriptionCacheStatus) {
+        result.yield(SubscriptionResponse(
+            data: data, cacheStatus: status,
+            etag: response.value(forHTTPHeaderField: "ETag") ?? (status == .notModified ? conditionalHeaders["If-None-Match"] : nil),
+            lastModified: response.value(forHTTPHeaderField: "Last-Modified")
+                ?? (status == .notModified ? conditionalHeaders["If-Modified-Since"] : nil),
+            contentType: response.mimeType
+        ))
+        result.finish()
+    }
+
+    private func fail(_ cause: SubscriptionUpdateError, byteCount: Int) {
+        result.finish(throwing: SubscriptionFetchFailure(
+            cause: cause, attempts: 1,
+            response: SubscriptionResponseMetadata(contentType: response?.mimeType, byteCount: byteCount)
+        ))
     }
 }
 
@@ -331,7 +398,7 @@ final class SecureSubscriptionFetcher: ProfileSubscriptionFetching, @unchecked S
         retryCount: Int = SecureSubscriptionFetcher.defaultRetryCount
     ) {
         self.policy = policy
-        self.maximumResponseBytes = maximumResponseBytes
+        self.maximumResponseBytes = max(0, maximumResponseBytes)
         self.timeout = timeout
         self.retryCount = retryCount
     }
@@ -378,7 +445,11 @@ final class SecureSubscriptionFetcher: ProfileSubscriptionFetching, @unchecked S
         var conditionalHeaders: [String: String] = [:]
         if let etag = subscription.etag { conditionalHeaders["If-None-Match"] = etag }
         if let lastModified = subscription.lastModified { conditionalHeaders["If-Modified-Since"] = lastModified }
-        let delegate = SubscriptionRedirectDelegate(policy: policy, conditionalHeaders: conditionalHeaders)
+        let (result, continuation) = AsyncThrowingStream<SubscriptionResponse, Error>.makeStream()
+        let delegate = SubscriptionDownload(
+            policy: policy, conditionalHeaders: conditionalHeaders,
+            maximumResponseBytes: maximumResponseBytes, result: continuation
+        )
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
@@ -395,30 +466,13 @@ final class SecureSubscriptionFetcher: ProfileSubscriptionFetching, @unchecked S
         for (field, value) in conditionalHeaders { request.setValue(value, forHTTPHeaderField: field) }
 
         do {
-            let (data, response) = try await session.data(for: request)
-            if delegate.rejectedRedirect { throw SubscriptionUpdateError.unsafeRedirect }
-            guard let http = response as? HTTPURLResponse else { throw SubscriptionUpdateError.invalidResponse }
-            let metadata = SubscriptionResponseMetadata(contentType: http.mimeType, byteCount: data.count)
-            if http.statusCode == 304 {
-                return SubscriptionResponse(
-                    data: Data(), cacheStatus: .notModified,
-                    etag: http.value(forHTTPHeaderField: "ETag") ?? subscription.etag,
-                    lastModified: http.value(forHTTPHeaderField: "Last-Modified") ?? subscription.lastModified,
-                    contentType: metadata.contentType
-                )
-            }
-            if http.expectedContentLength > Int64(maximumResponseBytes) || data.count > maximumResponseBytes {
-                throw SubscriptionFetchFailure(cause: .responseTooLarge, attempts: 1, response: metadata)
-            }
-            guard (200...299).contains(http.statusCode) else {
-                throw SubscriptionFetchFailure(cause: .httpStatus(http.statusCode), attempts: 1, response: metadata)
-            }
-            return SubscriptionResponse(
-                data: data, cacheStatus: .updated,
-                etag: http.value(forHTTPHeaderField: "ETag"),
-                lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
-                contentType: metadata.contentType
-            )
+            try Task.checkCancellation()
+            session.dataTask(with: request).resume()
+            var iterator = result.makeAsyncIterator()
+            let download = try await iterator.next()
+            try Task.checkCancellation()
+            guard let download else { throw SubscriptionUpdateError.invalidResponse }
+            return download
         } catch is CancellationError {
             throw SubscriptionUpdateError.cancelled
         } catch let failure as SubscriptionFetchFailure {

@@ -377,6 +377,23 @@ final class RuntimeControlTests: XCTestCase, ProfileTestCaseSupport {
         XCTAssertTrue(history.samples.isEmpty)
     }
 
+    func testOutboundFailureStagesRequireEngineErrorEvidence() {
+        let buffer = RuntimeLogBuffer()
+        buffer.append(Data("""
+        ERROR connection: outbound/anytls[Proxy]: dial tcp 192.0.2.2:443: i/o timeout
+        ERROR connection: outbound/anytls[Proxy]: dial tcp: lookup example.com: no such host
+        ERROR connection: outbound/anytls[Proxy]: tls: handshake failure
+        ERROR connection: outbound/anytls[Proxy]: authentication failed
+        ERROR connection: outbound/anytls[Proxy]: EOF
+        INFO connection: outbound/anytls[Proxy]: tls: status
+        ERROR inbound/mixed: tls: handshake failure
+
+        """.utf8))
+        XCTAssertEqual(buffer.snapshot().map(\.outboundFailureStage), [
+            .connection, .dns, .tls, .authentication, nil, nil, nil
+        ])
+    }
+
     func testRuntimeLogBufferBoundsEntriesHandlesPartialUTF8AndRedacts() {
         let buffer = RuntimeLogBuffer()
         buffer.append(Data("INFO first".utf8), timestamp: Date(timeIntervalSince1970: 1))

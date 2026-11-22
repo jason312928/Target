@@ -102,6 +102,23 @@ struct RuntimeLogEntry: Identifiable, Equatable, Sendable {
     let message: String
 }
 
+enum RuntimeOutboundFailureStage: String {
+    case dns, connection, tls, authentication
+}
+
+extension RuntimeLogEntry {
+    var outboundFailureStage: RuntimeOutboundFailureStage? {
+        guard level == .error else { return nil }
+        let text = message.lowercased()
+        guard text.contains("outbound/anytls") else { return nil }
+        if text.contains("x509:") || text.contains("tls:") || text.contains("tls handshake") { return .tls }
+        if text.contains("lookup ") || text.contains("no such host") { return .dns }
+        if text.contains("dial tcp") { return .connection }
+        if text.contains("authentication failed") { return .authentication }
+        return nil
+    }
+}
+
 /// A small process-local sink. Pipe callbacks only append bounded bytes; completed
 /// product entries are redacted before storage and never written to disk.
 final class RuntimeLogBuffer: @unchecked Sendable {

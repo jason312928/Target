@@ -161,7 +161,7 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
             XCTFail("Expected response size rejection")
         } catch let failure as SubscriptionFetchFailure {
             XCTAssertEqual(failure.cause, .responseTooLarge)
-            XCTAssertEqual(failure.response?.byteCount, 2_048)
+            XCTAssertEqual(failure.response?.byteCount, 0)
         }
     }
 
@@ -281,7 +281,7 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
 
         let compressedExpansion = try XCTUnwrap(Data(base64Encoded: "H4sIAAAAAAAC/3N0HNkAABNbl0kAAQAA"))
         let expansionServer = try MockHTTPServer(responses: [
-            .init(status: 200, headers: ["Content-Encoding": "gzip"], body: compressedExpansion)
+            .init(status: 200, headers: ["Content-Encoding": "gzip"], body: compressedExpansion, chunked: true)
         ])
         defer { expansionServer.stop() }
         do {
@@ -291,23 +291,28 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
             XCTFail("Expected decoded response limit")
         } catch let failure as SubscriptionFetchFailure {
             XCTAssertEqual(failure.cause, .responseTooLarge)
-            XCTAssertEqual(failure.response?.byteCount, 256)
+            let observedBytes = try XCTUnwrap(failure.response?.byteCount)
+            XCTAssertTrue(observedBytes == 0 || (129...256).contains(observedBytes))
         }
     }
 
-    func testChunkedResponseCannotBypassFinalSizeLimit() async throws {
+    func testChunkedResponseStopsBeforeServerFinishes() async throws {
         let server = try MockHTTPServer(responses: [
-            .init(status: 200, headers: [:], body: Data(repeating: 65, count: 256), chunked: true)
+            .init(status: 200, headers: [:], body: Data(), closeDelay: 2, rawResponse: Data((
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n"
+                + String(repeating: "A", count: 65_536) + "\r\n"
+            ).utf8))
         ])
         defer { server.stop() }
         do {
             _ = try await SecureSubscriptionFetcher(
                 policy: .localMockTesting, maximumResponseBytes: 128, timeout: 1, retryCount: 0
             ).fetch(subscription: RemoteSubscription(url: server.url))
-            XCTFail("Expected final chunked response limit")
+            XCTFail("Expected the size limit before the server finishes or the request times out")
         } catch let failure as SubscriptionFetchFailure {
             XCTAssertEqual(failure.cause, .responseTooLarge)
-            XCTAssertEqual(failure.response?.byteCount, 256)
+            let observedBytes = try XCTUnwrap(failure.response?.byteCount)
+            XCTAssertTrue((129...65_536).contains(observedBytes))
         }
     }
 
@@ -645,7 +650,7 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
             let result = try SubscriptionNormalizer().normalize(payload)
             XCTAssertEqual(result.summary.nodeCount, 3)
             XCTAssertEqual(result.summary.skippedNodeCount, 0)
-            XCTAssertEqual(result.summary.skippedTLSVerificationNodeCount, 0)
+            XCTAssertEqual(result.summary.skippedTLSVerificationNodeCount, 1)
             let outbounds = try generatedOutbounds(result.data)
             XCTAssertEqual((outbounds[1]["tls"] as? [String: Any])?["insecure"] as? Bool, true)
             XCTAssertEqual((outbounds[2]["tls"] as? [String: Any])?["insecure"] as? Bool, false)
@@ -653,7 +658,7 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
         }
     }
 
-    func testMultipleClashAnyTLSInsecureNodesImportWithoutTLSSkipAccounting() throws {
+    func testMultipleClashAnyTLSInsecureNodesAreCountedWithoutExcludingThem() throws {
         let result = try SubscriptionNormalizer().normalize(Data("""
         proxies:
           - {name: AnyTLS One, type: anytls, server: one.example.com, port: 443, password: fixture-one, skip-cert-verify: true}
@@ -662,7 +667,7 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
         XCTAssertEqual(result.summary.nodeCount, 2)
         XCTAssertEqual(result.summary.totalNodeCount, 2)
         XCTAssertEqual(result.summary.skippedNodeCount, 0)
-        XCTAssertEqual(result.summary.skippedTLSVerificationNodeCount, 0)
+        XCTAssertEqual(result.summary.skippedTLSVerificationNodeCount, 2)
         XCTAssertEqual(result.summary.protocols, [.anytls])
         XCTAssertTrue(result.summary.warnings.isEmpty)
         let outbounds = try generatedOutbounds(result.data)
@@ -670,6 +675,71 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
         let secondTLS = try XCTUnwrap(outbounds[2]["tls"] as? [String: Any])
         XCTAssertEqual(secondTLS["insecure"] as? Bool, true)
         XCTAssertEqual(secondTLS["server_name"] as? String, "edge.example.com")
+    }
+
+    func testClashAnyTLSPreservesCredentialsAndSessionParameters() throws {
+        let result = try SubscriptionNormalizer().normalize(Data("""
+        defaults: &defaults {password: 001234}
+        proxies:
+          - <<: *defaults
+            name: Regional One
+            type: anytls
+            server: ingress.example.com
+            port: 443
+            sni: edge.example.com
+            client-fingerprint: chrome
+            skip-cert-verify: true
+            alpn: [h2, http/1.1]
+            idle-session-check-interval: 15
+            idle-session-timeout: '45'
+            min-idle-session: 2
+            client-metadata: fixture-client
+          - {name: Regional Two, type: anytls, server: two.example.com, port: 443, password: ' fixture%20password '}
+        """.utf8))
+        let outbounds = try generatedOutbounds(result.data)
+        XCTAssertEqual(outbounds[1]["password"] as? String, "001234")
+        XCTAssertEqual(outbounds[1]["idle_session_check_interval"] as? String, "15s")
+        XCTAssertEqual(outbounds[1]["idle_session_timeout"] as? String, "45s")
+        XCTAssertEqual(outbounds[1]["min_idle_session"] as? Int, 2)
+        XCTAssertEqual(outbounds[1]["client_metadata"] as? String, "fixture-client")
+        XCTAssertEqual(outbounds[2]["password"] as? String, " fixture%20password ")
+        XCTAssertEqual(result.summary.skippedTLSVerificationNodeCount, 1)
+        if FileManager.default.isExecutableFile(atPath: singBoxExecutable.path) {
+            try SingBoxConfigurationChecker(executableURL: singBoxExecutable)
+                .check(configurationURL: writeCandidate(result.data)).get()
+        }
+
+        let uri = "anytls://fixture%2520value@example.com:443#Node"
+        let uriResult = try SubscriptionNormalizer().normalize(Data(uri.utf8))
+        XCTAssertEqual(try generatedOutbounds(uriResult.data)[1]["password"] as? String, "fixture%20value")
+    }
+
+    func testClashAnyTLSRejectsUnrepresentableConnectionOptions() {
+        for option in [
+            "network: ws", "tls: false", "skip-cert-verify: maybe",
+            "sni: one.example.com, servername: two.example.com",
+            "fingerprint: fixture-pin", "dialer-proxy: Other", "disable-reuse: true",
+            "idle-session-timeout: -1", "min-idle-session: true", "tfo: true"
+        ] {
+            assertIntakeError(.variantUnsupported, """
+            proxies:
+              - {name: Node, type: anytls, server: example.com, port: 443, password: fixture, \(option)}
+            """)
+        }
+    }
+
+    func testSingBoxPassThroughCountsOnlyEnabledInsecureOutboundTLS() throws {
+        let data = Data("""
+        {"inbounds":[{"tls":{"enabled":true,"insecure":true}}],"outbounds":[
+            {"type":"anytls","tls":{"enabled":true,"insecure":true}},
+            {"type":"anytls","tls":{"enabled":true,"insecure":false}},
+            {"type":"anytls","tls":{"enabled":false,"insecure":true}},
+            {"type":"anytls","tls":{"enabled":true,"insecure":1}}
+        ]}
+        """.utf8)
+        let result = try SubscriptionNormalizer().normalize(data)
+        XCTAssertEqual(result.data, data)
+        XCTAssertEqual(result.summary.skippedTLSVerificationNodeCount, 1)
     }
 
     func testMixedAnyTLSAndUnsupportedProtocolsSkipOnlyUnsupportedNodes() throws {
@@ -951,7 +1021,7 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
         XCTAssertEqual(result.summary.nodeCount, 3)
         XCTAssertEqual(result.summary.totalNodeCount, 3)
         XCTAssertEqual(result.summary.skippedNodeCount, 0)
-        XCTAssertEqual(result.summary.skippedTLSVerificationNodeCount, 0)
+        XCTAssertEqual(result.summary.skippedTLSVerificationNodeCount, 1)
         XCTAssertTrue(result.summary.warnings.isEmpty)
         let outbounds = try generatedOutbounds(result.data)
         let plainTLS = try XCTUnwrap(outbounds[1]["tls"] as? [String: Any])
@@ -1027,7 +1097,7 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
         XCTAssertEqual(tlsSkipped.summary.nodeCount, 2)
         XCTAssertEqual(tlsSkipped.summary.totalNodeCount, 3)
         XCTAssertEqual(tlsSkipped.summary.skippedNodeCount, 1)
-        XCTAssertEqual(tlsSkipped.summary.skippedTLSVerificationNodeCount, 0)
+        XCTAssertEqual(tlsSkipped.summary.skippedTLSVerificationNodeCount, 1)
         XCTAssertEqual(tlsSkipped.summary.skippedProtocols, [.hysteria2])
         XCTAssertEqual(tlsSkipped.summary.warnings, [.unsupportedNodesSkipped])
         let importedTLS = try XCTUnwrap(try generatedOutbounds(tlsSkipped.data)[2]["tls"] as? [String: Any])
@@ -1076,6 +1146,30 @@ final class ProfileSubscriptionTests: XCTestCase, ProfileTestCaseSupport {
         XCTAssertEqual(profile.subscription?.etag, "fixture-etag")
         XCTAssertEqual(try store.selectedProfileID(), profile.id)
         XCTAssertFalse(try recursiveData(in: root).contains(Data("test-token".utf8)))
+    }
+
+    func testSubscriptionImportPreservesLatestSelectionAfterReopeningStore() async throws {
+        let root = try temporaryDirectory()
+        let keyProvider = TestProfileKeyProvider()
+        let checker = TestChecker(result: .success(()))
+        let store = ProfileStore(rootDirectory: root, checker: checker, keyProvider: keyProvider)
+        let first = try store.create(name: "First")
+        let second = try store.create(name: "Second")
+        let operations = TargetSubscriptionOperations(store: store, fetcher: ImmediateSubscriptionFetcher(result: .success(.init(
+            data: Data("anytls://fixture@example.com:443#Node".utf8), cacheStatus: .updated, etag: nil, lastModified: nil
+        ))))
+        let pending = try await operations.prepareNew(name: "Provider", url: URL(string: "https://example.com/sub")!)
+        XCTAssertEqual(try store.selectedProfileID(), first.id)
+        try store.select(second.id)
+        let selection = try store.selectedValidVersion()
+        let imported = try operations.commit(pending)
+
+        let reopened = ProfileStore(rootDirectory: root, checker: checker, keyProvider: keyProvider)
+        XCTAssertEqual(try reopened.selectedProfileID(), second.id)
+        XCTAssertEqual(try reopened.selectedValidVersion().data, selection.data)
+        XCTAssertTrue(try reopened.listProfiles().contains { $0.id == imported.id })
+        try reopened.select(imported.id)
+        XCTAssertEqual(try store.selectedProfileID(), imported.id)
     }
 
     func testFailedNormalizationAndValidationLeaveNewProfileStateUnchanged() async throws {
@@ -1226,6 +1320,7 @@ private final class MockHTTPServer: @unchecked Sendable {
         let delay: TimeInterval
         let chunked: Bool
         let declaredContentLength: Int?
+        let closeDelay: TimeInterval
         let rawResponse: Data?
 
         init(
@@ -1235,6 +1330,7 @@ private final class MockHTTPServer: @unchecked Sendable {
             delay: TimeInterval = 0,
             chunked: Bool = false,
             declaredContentLength: Int? = nil,
+            closeDelay: TimeInterval = 0,
             rawResponse: Data? = nil
         ) {
             self.status = status
@@ -1243,6 +1339,7 @@ private final class MockHTTPServer: @unchecked Sendable {
             self.delay = delay
             self.chunked = chunked
             self.declaredContentLength = declaredContentLength
+            self.closeDelay = closeDelay
             self.rawResponse = rawResponse
         }
     }
@@ -1293,7 +1390,9 @@ private final class MockHTTPServer: @unchecked Sendable {
             }
             self.queue.asyncAfter(deadline: .now() + response.delay) {
                 if let rawResponse = response.rawResponse {
-                    connection.send(content: rawResponse, completion: .contentProcessed { _ in connection.cancel() })
+                    connection.send(content: rawResponse, completion: .contentProcessed { _ in
+                        self.queue.asyncAfter(deadline: .now() + response.closeDelay) { connection.cancel() }
+                    })
                     return
                 }
                 var header = "HTTP/1.1 \(response.status) Test\r\nConnection: close\r\n"

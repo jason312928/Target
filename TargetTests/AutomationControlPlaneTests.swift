@@ -786,6 +786,7 @@ final class AutomationControlPlaneTests: XCTestCase {
             checker: AutomationPassingChecker(),
             keyProvider: TestProfileKeyProvider()
         )
+        let original = try store.create(name: "Original")
         let token = "automation-token-must-not-appear"
         let operations = TargetAutomationOperations(
             profileStore: store,
@@ -807,7 +808,10 @@ final class AutomationControlPlaneTests: XCTestCase {
         XCTAssertFalse(encoded.contains("test-password"))
         XCTAssertTrue(encoded.contains("uri-list"))
         XCTAssertTrue(encoded.contains("nodeCount"))
-        XCTAssertEqual(try store.listProfiles().count, 1)
+        XCTAssertEqual(try store.listProfiles().count, 2)
+        guard case .object(let result) = response.result else { return XCTFail("Expected subscription result") }
+        XCTAssertEqual(result["selected"], .boolean(false))
+        XCTAssertEqual(try store.selectedProfileID(), original.id)
     }
 
     func testSubscriptionAutomationErrorsAreStableAndCredentialSafe() async throws {
