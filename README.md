@@ -24,11 +24,11 @@
 
 ## 关于 Target
 
-Target 是使用 Swift 与 SwiftUI 构建的原生 macOS sing-box 客户端。它把 Profile、节点、策略和运行状态放在同一个工作区里：你可以看见流量正在经过哪里，知道一次切换为什么发生，也能在需要时把控制权交还给自己。sing-box 以内核进程的形式在当前用户下运行，Target 只在用户明确连接时修改 macOS 系统代理。
+Target 是使用 Swift 与 SwiftUI 构建的原生 macOS sing-box 客户端。它把 Profile、节点、策略和运行状态放在同一个工作区里：你可以看见流量正在经过哪里，知道一次切换为什么发生，也能在需要时把控制权交还给自己。sing-box 以内核进程的形式在当前用户下运行，Target 只在用户明确连接时启用所选的连接模式。普通模式使用 macOS 系统代理，实验性 TUN 模式使用原生 utun。
 
 ## 现在可以做什么
 
-- **一键进入连接状态**：Connect 启动 Target 管理的 sing-box 实例并建立系统代理；Disconnect 与 Restart 共享同一套安全生命周期。
+- **一键进入连接状态**：Connect 启动 Target 管理的 sing-box 实例并建立所选的系统代理或实验性 TUN 会话；Disconnect 与 Restart 共享同一套安全生命周期。
 - **Profile 是工作台，不是文件夹**：创建、导入、导出、复制、重命名和删除配置；用 JSON 高亮、格式化、诊断、版本历史和上一有效版本恢复来持续整理它。
 - **让节点有一张地图**：在 Proxies 中按国家查看节点和路线，测试延迟，选择最低延迟的可用节点；还可以把网站拖到国家节点上，保存站点路由。
 - **Smart Routing，给每次切换一个理由**：Smart Switch 根据近期健康、目标和网络证据为新连接收敛选择器，同时保留现有连接；Smart Apply 会先确认选择，再只处理证据充分、可安全替换的连接，受保护或不确定的连接会被保留。
@@ -57,7 +57,7 @@ Profiles 工作区承接从“拿到一份 JSON”到“开始连接”的完整
 2. 在 Configuration 中编辑 JSON；编辑器提供语法高亮、格式化和错误定位。
 3. 保存前与启动前都运行 `sing-box check`。校验失败时，上一份有效版本继续保留。
 4. 通过版本历史查看变更，需要时恢复上一有效版本，再回到 Overview 或 Proxies。
-5. 在 Dashboard 或 Profile 工作区启动内核；系统代理可以单独启用或关闭。
+5. 在 Dashboard 或 Profile 工作区启动内核；普通模式使用系统代理，也可以在断开时切换到实验性 TUN 模式。两种模式不能同时启用。
 
 Profile 的长期存储使用 macOS Keychain 管理的认证加密，导入、导出、复制、重命名和删除也都从同一个 Profile 操作菜单完成。
 
@@ -196,11 +196,12 @@ Target/Resources/Scripts/install_sing_box.sh
 该脚本从 sing-box 官方 Release 下载固定版本、验证 SHA-256，并安装到用户的 Application Support 目录，全程不需要 `sudo`。
 
 > [!TIP]
-> 普通 Debug 构建默认处于 Host Safe Mode：可以构建和观察状态，但不会修改系统代理、DNS、路由、防火墙或 TUN。这是开发机保护机制，不是发布版行为。
+> 普通 Debug 构建默认处于 Host Safe Mode：可以构建和观察状态，但不会修改系统代理、DNS、路由、防火墙或 TUN。显式启用 TUN 仍需要匹配的 TargetService，并且必须在允许网络写入的隔离测试环境中运行。这是开发机保护机制，不是发布版行为。
 
 ## 当前边界
 
-- **没有 TUN**：当前连接方式是本地 HTTP/SOCKS mixed listener + macOS 系统代理。
+- **TUN 已实现但仍属实验性功能**：显式构建 `TARGET_ENABLE_TUN=YES` 后，Target 可通过原生 macOS `utun`、匹配的 TargetService 和 TargetTun 转发 TCP、UDP 与 DNS。TUN 默认关闭，必须在断开状态下选择，并且不能与 macOS 系统代理同时启用。
+- **TUN 尚未完成日常产品资格认证**：原生 utun、DNS、路由、helper 授权、崩溃恢复和网络切换已在隔离的 Tart Guest 中完成有界验证；宿主机日常使用、发布签名和完整分发资格仍未全面验证。
 - **没有稳定发行版**：现有下载均用于开发测试，尚未完成 Developer ID 签名、公证与完整发布资格验证。
 - **订阅兼容是有边界的**：复杂的服务商私有字段、路由和 DNS 行为可能需要手动调整。
 - **Smart 仍然是显式控制**：当前提供 Smart Switch 与 Smart Apply 的单次操作，不是后台自动选路或自适应重试系统。

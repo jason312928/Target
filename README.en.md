@@ -24,11 +24,11 @@
 
 ## About Target
 
-Target is a native Swift and SwiftUI sing-box client for macOS. It brings Profiles, nodes, policies, and runtime state into one workspace: you can see where traffic is going, understand why a switch happened, and keep control when you need it. sing-box runs as the signed-in user, and Target changes the macOS System Proxy only after an explicit Connect action.
+Target is a native Swift and SwiftUI sing-box client for macOS. It brings Profiles, nodes, policies, and runtime state into one workspace: you can see where traffic is going, understand why a switch happened, and keep control when you need it. sing-box runs as the signed-in user, and Target enables the selected connection mode only after an explicit Connect action. The regular mode uses the macOS System Proxy, while the experimental TUN mode uses native utun.
 
 ## What works today
 
-- **One action into a connected state** — Connect starts the Target-owned sing-box runtime and establishes the system-proxy session. Disconnect and Restart share the same safe lifecycle.
+- **One action into a connected state** — Connect starts the Target-owned sing-box runtime and establishes the selected System Proxy or experimental TUN session. Disconnect and Restart share the same safe lifecycle.
 - **A Profile workspace, not a file cabinet** — Create, import, export, duplicate, rename, and delete configurations, with JSON highlighting, formatting, diagnostics, version history, and previous-valid restore.
 - **A map for your nodes** — Browse nodes and routes by country, test latency, choose the lowest-latency available node, and drag a website onto a country node to save a site route.
 - **Smart Routing with a reason for every switch** — Smart Switch converges the selector for new connections using recent health, destination, and network evidence while preserving existing connections. Smart Apply confirms the selection first, then touches only connections with enough evidence to be safely replaceable; protected or uncertain connections stay intact.
@@ -57,7 +57,7 @@ The Profiles workspace covers the path from “I have a JSON file” to “I am 
 2. Edit JSON in Configuration with syntax highlighting, formatting, and error locations.
 3. Run `sing-box check` before saving and before launch. If validation fails, the previous valid version stays in place.
 4. Review the version history, restore the previous valid version when needed, then return to Overview or Proxies.
-5. Start the engine from Dashboard or the Profile workspace; System Proxy can be enabled or disabled independently.
+5. Start the engine from Dashboard or the Profile workspace. Regular mode uses System Proxy, or you can choose experimental TUN while disconnected. The two modes cannot run together.
 
 Long-term Profile storage uses authenticated encryption with a key managed by macOS Keychain. Import, export, duplicate, rename, and delete are all available from the same Profile action menu.
 
@@ -196,11 +196,12 @@ Target/Resources/Scripts/install_sing_box.sh
 The script downloads the pinned binary from the official sing-box release, verifies its SHA-256, and installs it under the user's Application Support directory without `sudo`.
 
 > [!TIP]
-> Regular Debug builds default to Host Safe Mode. They can build and observe state but will not change System Proxy, DNS, routes, firewall, or TUN. This protects the development Mac and is not the behavior of a release build.
+> Regular Debug builds default to Host Safe Mode. They can build and observe state but will not change System Proxy, DNS, routes, firewall, or TUN. Explicit TUN builds still require the matching TargetService and an isolated test environment that permits network writes. This protects the development Mac and is not the behavior of a release build.
 
 ## Current limits
 
-- **No TUN** — Target currently uses a local HTTP/SOCKS mixed listener plus the macOS System Proxy.
+- **TUN is implemented but experimental** — With `TARGET_ENABLE_TUN=YES`, Target can use native macOS `utun`, the matching TargetService, and TargetTun to forward TCP, UDP, and DNS. TUN is off by default, must be selected while disconnected, and cannot run together with the macOS System Proxy.
+- **TUN is not fully qualified for daily product use** — Native utun, DNS, routes, helper authorization, crash recovery, and network transitions have completed bounded validation in an isolated Tart Guest. Host daily use, release signing, and complete distribution qualification remain unverified.
 - **No stable distribution** — Current downloads are for development testing and have not completed Developer ID signing, notarization, or full release qualification.
 - **Bounded subscription support** — Complex provider-specific fields, routing, and DNS behavior may need manual adjustment.
 - **Smart is explicit for now** — Smart Switch and Smart Apply are user-triggered one-shot actions, not background automatic routing or adaptive retry.
