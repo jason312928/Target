@@ -84,12 +84,24 @@ struct TargetServiceRemovalLease: Codable, Equatable, Sendable {
 actor TargetServiceRemovalBarrier {
     private var preparing = false
     private var activeEnableCount = 0
+    private var tunnelOwner: UUID?
+
+    func reserveTunnel(_ id: UUID) throws {
+        guard tunnelOwner == nil, !preparing, pendingToken == nil, activeEnableCount == 0 else {
+            throw TunnelError.conflict
+        }
+        tunnelOwner = id
+    }
+
+    func releaseTunnel(_ id: UUID) {
+        if tunnelOwner == id { tunnelOwner = nil }
+    }
     private var pendingToken: Data?
     private var pendingSessionID: UUID?
     private var invalidatedSessionIDs = Set<UUID>()
 
     func beginEnable() throws {
-        guard !preparing, pendingToken == nil else {
+        guard tunnelOwner == nil, !preparing, pendingToken == nil else {
             throw SystemProxyError.serviceRemovalInProgress
         }
         activeEnableCount += 1
@@ -107,7 +119,7 @@ actor TargetServiceRemovalBarrier {
             invalidatedSessionIDs.remove(sessionID)
             throw SystemProxyError.invalidServiceRemovalSession
         }
-        guard !preparing, pendingToken == nil, activeEnableCount == 0 else {
+        guard tunnelOwner == nil, !preparing, pendingToken == nil, activeEnableCount == 0 else {
             throw SystemProxyError.serviceRemovalInProgress
         }
         preparing = true

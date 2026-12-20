@@ -50,6 +50,8 @@ let package = Package(
                     "Backend/RuntimeActivity.swift",
                     "Backend/RuntimeControl.swift",
                     "Backend/SingBoxBackend.swift",
+                    "Backend/TunnelSession.swift",
+                    "Service/TunnelContract.swift",
                     "Backend/TargetRuntimeOperations.swift",
                     "Backend/TargetSystemProxyOperations.swift",
                     "Service/HostNetworkSafety.swift",
@@ -92,6 +94,7 @@ let package = Package(
                     sources: [
                     "DeepOptimizationTests.swift",
                     "SmartPolicyEngineTests.swift",
+                    "TunnelTests.swift",
                     "SmartPolicyShadowTests.swift",
                     "SmartPolicyApplyTests.swift",
                     "SmartAutoSwitchTests.swift",

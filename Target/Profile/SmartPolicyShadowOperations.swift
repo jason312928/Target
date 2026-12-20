@@ -311,6 +311,22 @@ struct SmartApplicationResult: Equatable, Sendable {
     let preservedConnectionCount: Int
     let reasonCode: String
 
+    /// Compatibility initializer for presentation and domain tests that build
+    /// an already-normalized aggregate result directly.
+    init(
+        action: SmartApplicationAction,
+        selectorSwitched: Bool,
+        closedConnectionCount: Int,
+        preservedConnectionCount: Int,
+        reasonCode: String
+    ) {
+        self.action = action
+        self.selectorSwitched = selectorSwitched
+        self.closedConnectionCount = closedConnectionCount
+        self.preservedConnectionCount = preservedConnectionCount
+        self.reasonCode = reasonCode
+    }
+
     init(action: SmartApplicationAction, result: SmartPolicyApplyResult) {
         self.action = action
         selectorSwitched = result.applied

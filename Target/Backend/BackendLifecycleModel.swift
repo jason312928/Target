@@ -32,6 +32,8 @@ final class BackendLifecycleModel {
     private let unregisterService: @Sendable () throws -> Void
     private let cancellationReconciliationTimeout = Duration.milliseconds(250)
 
+    private(set) var tunnelSelected = false
+    private(set) var tunnelError: TunnelError?
     private(set) var status: BackendStatus
     private(set) var serviceInstallation: ServiceInstallationState
     private(set) var xpcState: XPCConnectionState
@@ -111,6 +113,18 @@ final class BackendLifecycleModel {
 
     var canInstallEngine: Bool { !isBusy && status.engineInstallation != .installed }
 
+    var canSelectTunnel: Bool {
+        !isBusy && !isEngineRunning && (tunnelSelected || (hostNetworkSafetyMode.permitsNetworkWrites
+            && serviceInstallation == .enabled && backend is any TunnelStarting
+            && systemProxyStatus.isSafeForServiceRemoval))
+    }
+
+    func selectTunnel(_ selected: Bool) {
+        guard canSelectTunnel else { return }
+        tunnelSelected = selected
+        tunnelError = nil
+    }
+
     var canStart: Bool {
         !isBusy
             && status.engineInstallation == .installed
@@ -135,7 +149,7 @@ final class BackendLifecycleModel {
     var systemProxyStateKey: String { systemProxyStatus.state.localizedKey }
     var systemProxyErrorKey: String? { systemProxyStatus.error?.localizedKey }
     var canEnableSystemProxy: Bool {
-        hostNetworkSafetyMode.permitsNetworkWrites && !isBusy && lifecycleState == .running && systemProxyStatus.state != .enabled
+        !status.tunnelActive && hostNetworkSafetyMode.permitsNetworkWrites && !isBusy && lifecycleState == .running && systemProxyStatus.state != .enabled
     }
     var canDisableSystemProxy: Bool {
         hostNetworkSafetyMode.permitsNetworkWrites && !isBusy && [.enabled, .recoveryRequired, .failed].contains(systemProxyStatus.state)
@@ -152,7 +166,7 @@ final class BackendLifecycleModel {
     /// daemon without enabling proxy, DNS, route, firewall, or TUN operations.
     var canManageService: Bool { !isBusy }
     var canRemoveService: Bool {
-        canManageService
+        canManageService && !status.tunnelActive
             && serviceInstallation != .notRegistered
             && hasAuthoritativeSystemProxyStatus
             && systemProxyStatus.isSafeForServiceRemoval
@@ -361,8 +375,51 @@ final class BackendLifecycleModel {
         }
     }
 
+    private func connectTunnel(restart: Bool) {
+        guard let starter = backend as? any TunnelStarting, hostNetworkSafetyMode.permitsNetworkWrites else {
+            tunnelError = .unavailable
+            return
+        }
+        lifecycleState = .starting
+        tunnelError = nil
+        error = nil
+        operationTask = Task { [weak self, backend, runtimeOperations] in
+            guard let self else { return }
+            do {
+                if restart {
+                    let stopped = try await runtimeOperations.stopEngineSafely()
+                    applyAuthoritativeEngineStatus(stopped.engineStatus)
+                }
+                await loadSystemProxyStatus()
+                guard hasAuthoritativeSystemProxyStatus, systemProxyStatus.isSafeForServiceRemoval else {
+                    throw TunnelError.conflict
+                }
+                try Task.checkCancellation()
+                let updated = try await starter.startTunnel { [weak self] failure in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.tunnelError = failure
+                        self.status.tunnelActive = false
+                        self.refresh()
+                    }
+                }
+                finish(with: updated)
+            } catch {
+                let actual = try? await backend.queryStatus()
+                if let actual { applyAuthoritativeEngineStatus(actual) }
+                if let failure = error as? BackendError { finish(with: failure) }
+                else {
+                    if !(error is CancellationError) { tunnelError = error as? TunnelError ?? .unavailable }
+                    lifecycleState = .settled(from: status)
+                    operationTask = nil
+                }
+            }
+        }
+    }
+
     func start() {
         guard canStart else { return }
+        if tunnelSelected { connectTunnel(restart: false); return }
         do {
             lifecycleState = try BackendLifecycleState.begin(.start, from: lifecycleState)
             error = nil
@@ -432,6 +489,7 @@ final class BackendLifecycleModel {
 
     func restartWithCurrentProfile() {
         guard canRestart else { return }
+        if status.tunnelActive { connectTunnel(restart: true); return }
         lifecycleState = .stopping
         error = nil
         let backend = backend

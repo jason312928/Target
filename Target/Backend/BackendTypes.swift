@@ -79,6 +79,8 @@ struct BackendStatus: Codable, Equatable, Sendable {
     var runningProfileID: UUID?
     var runningProfileRevision: Int?
     var restartRequired = false
+    // Session-local, never reconstructed from disk or remote status.
+    var tunnelActive = false
 
     init(
         serviceInstallation: ServiceInstallationState,

@@ -1,11 +1,12 @@
 import Darwin
 import Foundation
 
-actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeControlDescriptorProviding, RuntimePolicyApplying, RuntimePolicyHealthProbing, RuntimeSnapshotProviding, RuntimeConnectionProviding, RuntimeLogProviding, SmartShadowRuntimeReading, SmartAutoRuntimeReading, SmartContinuityRuntimeReading, SmartContinuityRuntimeClosing {
+actor SingBoxBackend: TunnelStarting, EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeControlDescriptorProviding, RuntimePolicyApplying, RuntimePolicyHealthProbing, RuntimeSnapshotProviding, RuntimeConnectionProviding, RuntimeLogProviding, SmartShadowRuntimeReading, SmartAutoRuntimeReading, SmartContinuityRuntimeReading, SmartContinuityRuntimeClosing {
     static let applicationSupportDirectoryName = "Target"
     static let engineDirectoryName = "sing-box"
 
     private var process: Process?
+    private var tunnel: TunnelSession?
     private let runtimeLogBuffer = RuntimeLogBuffer()
     private let portProbe: any LocalEnginePortProbing
     private let portSelector: any LocalEnginePortSelecting
@@ -52,6 +53,7 @@ actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeC
         }
         if case let .processExited(expiredRecord)? = disposition,
            runtimeOwnership.discardExitedRecord(expiredRecord) {
+            await detachTunnel()
             runtimeConfigurations.remove(id: expiredRecord.runtimeConfigurationID)
             if process?.processIdentifier == expiredRecord.pid {
                 process = nil
@@ -98,7 +100,7 @@ actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeC
         } else {
             restartRequired = false
         }
-        return BackendStatus(
+        var result = BackendStatus(
             serviceInstallation: .notRegistered,
             engineState: verifiedRecord == nil ? .stopped : .running,
             engineInstallation: installation,
@@ -109,6 +111,8 @@ actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeC
             runningProfileRevision: verifiedRecord?.profileRevision,
             restartRequired: restartRequired
         )
+        result.tunnelActive = verifiedRecord != nil && tunnel != nil
+        return result
     }
 
     func currentPolicyRuntimeEvidence() async -> PolicyRuntimeEvidence {
@@ -602,6 +606,19 @@ actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeC
     }
 
     func startEngine() async throws -> BackendStatus {
+        try await launch(plan: nil, onLoss: { _ in })
+    }
+
+    func startTunnel(onLoss: @escaping @Sendable (TunnelError) -> Void) async throws -> BackendStatus {
+        guard TunnelContract.supported, TargetValidationPolicy.hostNetworkSafetyMode.permitsNetworkWrites,
+              TargetServiceRegistration.status == .enabled else { throw TunnelError.unavailable }
+        guard HostNetworkEnvironmentProbe().inspect().mayTakeOverNetwork else { throw TunnelError.conflict }
+        let plan = TunnelPlan(uplink: try .current(), port: try portSelector.selectAvailablePort(),
+                              password: try SecureRuntimeControlSecretGenerator().generate())
+        return try await launch(plan: plan, onLoss: onLoss)
+    }
+
+    private func launch(plan: TunnelPlan?, onLoss: @escaping @Sendable (TunnelError) -> Void) async throws -> BackendStatus {
         guard !policyMutationInProgress else { throw BackendError.invalidLifecycleTransition }
         policyMutationInProgress = true
         defer { policyMutationInProgress = false }
@@ -627,7 +644,8 @@ actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeC
         }
         guard installationStatus() == .installed else { throw BackendError.engineNotInstalled }
 
-        let prepared = try prepareSelectedConfiguration()
+        let base = try prepareSelectedConfiguration()
+        let prepared = try plan?.prepare(base) ?? base
         try Task.checkCancellation()
         let temporary = try runtimeConfigurations.write(prepared.data)
         var launched: Process?
@@ -656,7 +674,25 @@ actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeC
             }
             try Task.checkCancellation()
             process = candidate
-            return try await queryStatus()
+            if let plan {
+                guard await portProbe.isListening(on: plan.port), candidate.isRunning,
+                      let record = await runtimeOwnership.ownedRecord(), record.pid == candidate.processIdentifier else {
+                    throw TunnelError.engine
+                }
+                let session = TunnelSession()
+                try await session.start(plan) { [weak self, weak session] failure in
+                    guard let session else { return }
+                    Task { await self?.lostTunnel(session, error: failure, onLoss: onLoss) }
+                }
+                tunnel = session
+            }
+            let status = try await queryStatus()
+            try Task.checkCancellation()
+            guard plan == nil || status.engineState == .running else { throw TunnelError.engine }
+            return status
+        } catch let error as TunnelError {
+            await cleanupFailedLaunch(process: launched, configurationID: temporary.id)
+            throw error
         } catch is CancellationError {
             await cleanupFailedLaunch(process: launched, configurationID: temporary.id)
             throw CancellationError()
@@ -669,6 +705,19 @@ actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeC
         }
     }
 
+    private func lostTunnel(_ session: TunnelSession, error: TunnelError,
+                            onLoss: @escaping @Sendable (TunnelError) -> Void) async {
+        guard tunnel === session else { return }
+        tunnel = nil
+        onLoss(error)
+    }
+
+    private func detachTunnel() async {
+        let session = tunnel
+        tunnel = nil
+        await session?.stop()
+    }
+
     func stopEngine() async throws -> BackendStatus {
         guard !policyMutationInProgress else { throw BackendError.invalidLifecycleTransition }
         policyMutationInProgress = true
@@ -677,6 +726,7 @@ actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeC
             throw BackendError.invalidLifecycleTransition
         }
         try Task.checkCancellation()
+        await detachTunnel()
         let terminated: Bool
         if let process, process.processIdentifier == record.pid, process.isRunning {
             terminated = await stopOwnedProcess(process)
@@ -738,6 +788,7 @@ actor SingBoxBackend: EngineInstalling, PolicyRuntimeEvidenceProviding, RuntimeC
     }
 
     private func cleanupFailedLaunch(process: Process?, configurationID: UUID) async {
+        await detachTunnel()
         if let process { _ = await stopOwnedProcess(process) }
         runtimeOwnership.clearRecord()
         runtimeConfigurations.remove(id: configurationID)

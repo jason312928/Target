@@ -199,7 +199,7 @@ final class SystemProxyRecoveryAvailabilityTests: XCTestCase {
                 unregisterService: { throw BackendError.serviceRegistrationFailed },
                 serviceStatus: { .enabled }
             )
-            XCTFail("Expected unregister failure")
+            XCTFail("Expected service removal to fail")
         } catch {
             XCTAssertEqual(error as? BackendError, .serviceRegistrationFailed)
         }

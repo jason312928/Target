@@ -149,7 +149,7 @@ actor TargetSystemProxyOperations: TargetSystemProxyOperating {
             } catch {
                 let fallback = await self?.lastStatus() ?? .disabled
                 throw TargetSystemProxyOperationError(
-                    operationError: .statusUnavailable,
+                    operationError: error as? SystemProxyError ?? .statusUnavailable,
                     reconciledStatus: fallback.preservingRecoveryEvidenceWhileStatusIsUnavailable()
                 )
             }

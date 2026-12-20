@@ -390,7 +390,7 @@ private final class RemovalConnectionState: @unchecked Sendable {
     }
 }
 
-private final class XPCReplyOnce<Value>: @unchecked Sendable {
+final class XPCReplyOnce<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Value, Error>?
     private var timeoutWorkItem: DispatchWorkItem?

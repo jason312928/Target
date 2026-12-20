@@ -5,7 +5,12 @@ private final class TargetServiceServer: NSObject, NSXPCListenerDelegate {
     private let listener = NSXPCListener(machServiceName: TargetServiceIdentifiers.machService)
     private let removalBarrier = TargetServiceRemovalBarrier()
 
+    private lazy var tunnel = TunnelListener(barrier: removalBarrier)
+
     func run() {
+        if TunnelContract.supported && TargetValidationPolicy.hostNetworkSafetyMode.permitsNetworkWrites {
+            tunnel.run()
+        }
         listener.delegate = self
         listener.resume()
         RunLoop.current.run()

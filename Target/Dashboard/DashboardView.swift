@@ -64,6 +64,10 @@ struct DashboardView: View {
                 connectionStatus
                 Divider()
                 systemProxyControl
+                if TunnelContract.supported {
+                    Divider()
+                    tunnelControl
+                }
             }
         }
         .accessibilityIdentifier("dashboard.main-control")
@@ -167,6 +171,34 @@ struct DashboardView: View {
 
     private func activityMetric(_ titleKey: String, _ value: String?, _ symbol: String) -> some View {
         DashboardActivityMetric(titleKey: titleKey, value: value, symbol: symbol)
+    }
+
+    private var tunnelControl: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: Binding(
+                get: { lifecycle.isEngineRunning ? lifecycle.status.tunnelActive : lifecycle.tunnelSelected },
+                set: { lifecycle.selectTunnel($0) }
+            )) {
+                HStack(spacing: 12) {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.title3)
+                        .foregroundStyle(lifecycle.status.tunnelActive ? Color.green : Color.secondary)
+                        .frame(width: 28, height: 28)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("tun.title").font(.headline)
+                        Text(LocalizedStringKey(lifecycle.status.tunnelActive ? "tun.active" :
+                            lifecycle.isEngineRunning ? "tun.disconnect" : "tun.hint"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .toggleStyle(.switch)
+            .disabled(!lifecycle.canSelectTunnel)
+            .accessibilityIdentifier("dashboard.tunnel")
+            if let failure = lifecycle.tunnelError {
+                TargetNotice(level: .warning, messageKey: failure.key)
+            }
+        }
     }
 
     private var systemProxyControl: some View {
